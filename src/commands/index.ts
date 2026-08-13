@@ -864,6 +864,12 @@ function monitorCliPath(): string {
   throw new Error('未配置 WXM_APP_SERVER_CLI。请将它设置为 wxm-codex-app-server 的绝对路径。');
 }
 
+function agentMonitorCliPath(): string {
+  const configured = process.env.WXM_AGENT_MONITOR_CLI?.trim();
+  if (configured) return configured;
+  throw new Error('未配置 WXM_AGENT_MONITOR_CLI。请将它设置为 wxm-agent-monitor 的绝对路径。');
+}
+
 async function runAppServerCli(
   provider: AgentProvider,
   args: string[],
@@ -879,6 +885,59 @@ async function runAppServerCli(
   );
   if (stderr.trim()) log.info('agent-monitor', 'stderr', { provider, message: stderr.trim().slice(-2000) });
   return stdout.trim();
+}
+
+async function runAgentMonitor(): Promise<string> {
+  const home = process.env.WXM_CODEX_HOME_ROOT?.trim();
+  if (!home) throw new Error('未配置 WXM_CODEX_HOME_ROOT，无法确定 Codex 会话目录。');
+  const args = ['--json', '--home', home];
+  const supervisorRoot = process.env.WXM_AGENT_MONITOR_SUPERVISOR_ROOT?.trim();
+  if (supervisorRoot) args.push('--supervisor-root', supervisorRoot);
+  const { stdout, stderr } = await execFileAsync(agentMonitorCliPath(), args, {
+    env: process.env,
+    timeout: Number(process.env.WXM_AGENT_MONITOR_TIMEOUT_MS ?? 15000),
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  if (stderr.trim()) log.info('agent-monitor', 'stderr', { message: stderr.trim().slice(-2000) });
+  return stdout.trim();
+}
+
+function formatMachineMonitor(raw: string): string {
+  const report = JSON.parse(raw) as Record<string, unknown>;
+  const agents = (report.agents ?? []) as Array<Record<string, unknown>>;
+  const sessions = (report.sessions ?? []) as Array<Record<string, unknown>>;
+  const gpu = (report.gpu_processes ?? []) as Array<Record<string, unknown>>;
+  const tasks = (report.supervisor_tasks ?? []) as Array<Record<string, unknown>>;
+  const lines = [
+    `机器监控 owner=${report.owner ?? '-'} agent进程=${agents.length} session=${sessions.length} GPU=${gpu.length}`,
+    '',
+    'Codex/Claude sessions:',
+  ];
+  if (!sessions.length) lines.push('- none');
+  for (const row of sessions.slice(0, 30)) {
+    lines.push(`- ${row.state ?? '-'} ${row.profile ?? '-'} ${row.session_id ?? '-'} ${String(row.title ?? '').slice(0, 100)}`);
+  }
+  lines.push('', 'GPU processes:');
+  if (!gpu.length) lines.push('- none');
+  for (const row of gpu.slice(0, 40)) {
+    const agent = row.agent as Record<string, unknown> | null;
+    const linked = row.session_id ? ` session=${row.session_id}` : '';
+    lines.push(
+      `- pid=${row.pid ?? '-'} gpu=${row.gpu_uuid ?? '-'} ` +
+        `agent=${row.profile ?? agent?.profile ?? 'unassociated'} ` +
+        `via=${row.association_reason ?? 'unassociated'}${linked} ` +
+        `${String(row.command ?? '').slice(0, 120)}`,
+    );
+  }
+  lines.push('', 'Supervisor tasks:');
+  if (!tasks.length) lines.push('- none');
+  for (const row of tasks.slice(0, 30)) {
+    lines.push(`- ${row.state ?? '-'} owner=${row.owner ?? '-'} ${row.task_id ?? '-'}`);
+  }
+  if (sessions.length > 30 || gpu.length > 40 || tasks.length > 30) {
+    lines.push('', '（列表已截断，请在机器上运行 wxm-agent-monitor --json 查看完整数据。）');
+  }
+  return lines.join('\n');
 }
 
 function formatAgentStatus(raw: string, provider: AgentProvider): string {
@@ -898,6 +957,10 @@ function formatAgentStatus(raw: string, provider: AgentProvider): string {
 async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
   const parts = args.trim().split(/\s+/).filter(Boolean);
   const action = parts[0] ?? 'status';
+  if (action === 'monitor' || action === 'machine' || action === 'gpu') {
+    await reply(ctx, formatMachineMonitor(await runAgentMonitor()));
+    return;
+  }
   const explicitProvider = parts[1] ?? '';
   const provider = monitorProvider(ctx, explicitProvider);
   if (action === 'status' || action === 'sessions') {
@@ -965,7 +1028,7 @@ async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
   }
   await reply(
     ctx,
-    '用法：`/agent status [work|global]`、`/agent history [work|global] [数量]`、' +
+    '用法：`/agent monitor`、`/agent status [work|global]`、`/agent history [work|global] [数量]`、' +
       '`/agent start [work|global] <绝对目录> <任务>`、' +
       '`/agent attach [work|global] <thread-id>`、`/agent inspect [work|global] <thread-id>`、' +
       '`/agent send [work|global] <thread-id> <指令>`',
