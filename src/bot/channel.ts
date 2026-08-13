@@ -265,8 +265,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // Per-request REST timeout — without a cap a slow API can hang the
     // event-handling thread.
     httpTimeoutMs: 30_000,
-    // Route WS + REST through HTTPS_PROXY / HTTP_PROXY when set (no-op otherwise).
-    respectProxyEnv: true,
+    // Feishu REST/WS direct connection is more reliable on the shared DSW
+    // machine. Codex child processes keep the parent's proxy environment.
+    respectProxyEnv: process.env.LARK_CHANNEL_RESPECT_PROXY === '1',
   };
 
   const channel = createLarkChannel(opts);
@@ -465,7 +466,26 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     controls.meeting = meetingManager;
   }
 
-  await channel.connect();
+  // Feishu's bootstrap request must bypass the inherited account proxy on
+  // this machine, while Codex children still need that proxy for global API
+  // access. Keep the direct-connect override scoped to this handshake only.
+  const proxyKeys = [
+    'http_proxy', 'https_proxy', 'all_proxy',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+  ] as const;
+  const savedProxyEnv = Object.fromEntries(
+    proxyKeys.map((key) => [key, process.env[key]]),
+  );
+  for (const key of proxyKeys) delete process.env[key];
+  try {
+    await channel.connect();
+  } finally {
+    for (const key of proxyKeys) {
+      const value = savedProxyEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
   const ownerRefresh = createOwnerRefreshController({
     controls,
     source: channel,

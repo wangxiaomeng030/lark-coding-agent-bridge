@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
+import { promisify } from 'node:util';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
@@ -165,6 +167,7 @@ const RESUME_CANDIDATE_TTL_MS = 10 * 60 * 1000;
 const resumeCandidates = new Map<string, ResumeCandidate>();
 const AUDIT_SAFE_COMMAND_REPLY = '命令已处理。';
 const RESUME_APPLIED_REPLY = '已完成，请继续发送下一条消息。';
+const execFileAsync = promisify(execFile);
 
 const handlers: Record<string, Handler> = {
   '/new': handleNew,
@@ -186,6 +189,7 @@ const handlers: Record<string, Handler> = {
   '/invite': handleInvite,
   '/remove': handleRemove,
   '/meeting': handleMeeting,
+  '/agent': handleAgent,
 };
 
 /**
@@ -207,6 +211,7 @@ const ADMIN_COMMANDS = new Set([
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
+  '/agent',
 ]);
 
 function isAdminCommand(cmd: string): boolean {
@@ -237,6 +242,7 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   } catch (err) {
     log.fail('command', err, { cmd });
     reportMetric('command_fail', 1, { step: 'dispatch' });
+    await reply(ctx, `❌ 命令执行失败：${err instanceof Error ? err.message : String(err)}`);
   }
   return true;
 }
@@ -835,6 +841,135 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     chatMode: ctx.chatMode,
   });
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+}
+
+type AgentProvider = 'work' | 'global';
+
+function monitorProvider(ctx: CommandContext, requested: string): AgentProvider {
+  const value = requested.trim().toLowerCase();
+  if (value === 'work' || value === 'global') return value;
+  const codexHome = ctx.controls.profileConfig.codex?.codexHome ?? '';
+  if (codexHome.endsWith('/.codex-global')) return 'global';
+  if (codexHome.endsWith('/.codex-work')) return 'work';
+  const configured = process.env.WXM_AGENT_PROVIDER?.trim().toLowerCase();
+  if (configured === 'work' || configured === 'global') return configured;
+  if (process.env.CODEX_HOME?.endsWith('/.codex-global')) return 'global';
+  if (process.env.CODEX_HOME?.endsWith('/.codex-work')) return 'work';
+  throw new Error('无法确定 Codex provider，请使用 `/agent status work` 或 `/agent status global`。');
+}
+
+function monitorCliPath(): string {
+  const configured = process.env.WXM_APP_SERVER_CLI?.trim();
+  if (configured) return configured;
+  throw new Error('未配置 WXM_APP_SERVER_CLI。请将它设置为 wxm-codex-app-server 的绝对路径。');
+}
+
+async function runAppServerCli(
+  provider: AgentProvider,
+  args: string[],
+): Promise<string> {
+  const { stdout, stderr } = await execFileAsync(
+    monitorCliPath(),
+    ['--provider', provider, '--json', ...args],
+    {
+      env: process.env,
+      timeout: Number(process.env.WXM_APP_SERVER_TIMEOUT_MS ?? 120000),
+      maxBuffer: 4 * 1024 * 1024,
+    },
+  );
+  if (stderr.trim()) log.info('agent-monitor', 'stderr', { provider, message: stderr.trim().slice(-2000) });
+  return stdout.trim();
+}
+
+function formatAgentStatus(raw: string, provider: AgentProvider): string {
+  const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
+  if (!Array.isArray(rows) || rows.length === 0) return `机器当前没有加载中的 ${provider} Codex session。`;
+  const lines = [`${provider} 当前加载中的 Codex session：`];
+  for (const row of rows) {
+    const turn = (row.latest_turn ?? {}) as Record<string, unknown>;
+    lines.push(
+      `- ${row.thread_id ?? '-'} 状态=${row.status ?? '-'} ` +
+        `turn=${turn.id ?? '-'} ${String(row.preview ?? row.cwd ?? '').slice(0, 160)}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+  const action = parts[0] ?? 'status';
+  const explicitProvider = parts[1] ?? '';
+  const provider = monitorProvider(ctx, explicitProvider);
+  if (action === 'status' || action === 'sessions') {
+    const raw = await runAppServerCli(provider, ['status']);
+    await reply(ctx, formatAgentStatus(raw, provider));
+    return;
+  }
+  if (action === 'history') {
+    const limit = parts[2] && /^\d+$/.test(parts[2]) ? parts[2] : '10';
+    const raw = await runAppServerCli(provider, ['history', '--limit', limit]);
+    const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
+    if (rows.length === 0) {
+      await reply(ctx, `当前没有可发现的 ${provider} Codex 历史会话。`);
+      return;
+    }
+    const lines = [`${provider} 最近的 Codex 会话：`];
+    for (const row of rows) {
+      lines.push(
+        `- \`${row.thread_id ?? '-'}\` ${row.status ?? '-'} ` +
+          `${String(row.preview ?? '').slice(0, 120)}\n  cwd=${row.cwd ?? '-'}`,
+      );
+    }
+    await reply(ctx, lines.join('\n'));
+    return;
+  }
+  if (action === 'inspect' && parts[2]) {
+    const raw = await runAppServerCli(provider, ['inspect', parts[2]]);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    await reply(ctx, `会话详情：\n\n\`\`\`json\n${JSON.stringify(parsed, null, 2).slice(0, 12000)}\n\`\`\``);
+    return;
+  }
+  if (action === 'attach' && parts[2]) {
+    const threadId = parts[2];
+    const raw = await runAppServerCli(provider, ['attach', threadId]);
+    const parsed = JSON.parse(raw) as { thread_id?: string; cwd?: string; status?: string };
+    await reply(
+      ctx,
+      `已接入 Codex 会话：\`${parsed.thread_id ?? threadId}\`\n` +
+        `工作目录：\`${parsed.cwd ?? '(未知)'}\`\n` +
+        `状态：${parsed.status ?? 'unknown'}\n` +
+        '请关闭原来的 Codex TUI，之后通过飞书发送 `/agent send` 指令。',
+    );
+    return;
+  }
+  if (action === 'send' && parts[2] && parts.length >= 4) {
+    const threadId = parts[2];
+    const prompt = parts.slice(3).join(' ');
+    await reply(ctx, `已向 \`${threadId}\` 发送指令，等待 Codex 返回…`);
+    const raw = await runAppServerCli(provider, ['send', threadId, prompt]);
+    await reply(ctx, `Codex 返回：\n\n\`\`\`text\n${raw.slice(-12000)}\n\`\`\``);
+    return;
+  }
+  if (action === 'start' && parts[2] && parts.length >= 4) {
+    const cwd = parts[2];
+    const prompt = parts.slice(3).join(' ');
+    await reply(ctx, `正在创建 app-server 会话，工作目录：\`${cwd}\`…`);
+    const raw = await runAppServerCli(provider, ['start', cwd, prompt]);
+    const parsed = JSON.parse(raw) as { thread_id?: string; cwd?: string };
+    await reply(
+      ctx,
+      `app-server 会话已创建：\`${parsed.thread_id ?? '(未知)'}\`\n` +
+        `工作目录：\`${parsed.cwd ?? cwd}\``,
+    );
+    return;
+  }
+  await reply(
+    ctx,
+    '用法：`/agent status [work|global]`、`/agent history [work|global] [数量]`、' +
+      '`/agent start [work|global] <绝对目录> <任务>`、' +
+      '`/agent attach [work|global] <thread-id>`、`/agent inspect [work|global] <thread-id>`、' +
+      '`/agent send [work|global] <thread-id> <指令>`',
+  );
 }
 
 function formatOwnerState(ctx: CommandContext): string {
