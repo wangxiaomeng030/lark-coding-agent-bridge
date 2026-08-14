@@ -906,20 +906,40 @@ function formatMachineMonitor(raw: string): string {
   const report = JSON.parse(raw) as Record<string, unknown>;
   const agents = (report.agents ?? []) as Array<Record<string, unknown>>;
   const sessions = (report.sessions ?? []) as Array<Record<string, unknown>>;
+  const groups = (report.session_gpu_groups ?? []) as Array<Record<string, unknown>>;
   const gpu = (report.gpu_processes ?? []) as Array<Record<string, unknown>>;
+  const unassociated = (report.unassociated_gpu_processes ?? []) as Array<Record<string, unknown>>;
   const tasks = (report.supervisor_tasks ?? []) as Array<Record<string, unknown>>;
+  const liveGroups = groups.filter((group) => {
+    const row = (group.session ?? {}) as Record<string, unknown>;
+    return row.state === 'active' || row.state === 'idle';
+  });
+  const endedCount = groups.filter((group) => {
+    const row = (group.session ?? {}) as Record<string, unknown>;
+    return row.state === 'ended';
+  }).length;
   const lines = [
     `机器监控 owner=${report.owner ?? '-'} agent进程=${agents.length} session=${sessions.length} GPU=${gpu.length}`,
     '',
-    'Codex/Claude sessions:',
+    'Sessions -> GPU:',
   ];
   if (!sessions.length) lines.push('- none');
-  for (const row of sessions.slice(0, 30)) {
+  for (const group of liveGroups.slice(0, 40)) {
+    const row = (group.session ?? {}) as Record<string, unknown>;
+    const linked = (group.gpu_processes ?? []) as Array<Record<string, unknown>>;
     lines.push(`- ${row.state ?? '-'} ${row.profile ?? '-'} ${row.session_id ?? '-'} ${String(row.title ?? '').slice(0, 100)}`);
+    if (!linked.length) {
+      lines.push('  GPU: none');
+    } else {
+      for (const process of linked) {
+        lines.push(`  GPU pid=${process.pid ?? '-'} ${process.gpu_uuid ?? '-'} via=${process.association_reason ?? '-'} ${String(process.command ?? '').slice(0, 100)}`);
+      }
+    }
   }
-  lines.push('', 'GPU processes:');
-  if (!gpu.length) lines.push('- none');
-  for (const row of gpu.slice(0, 40)) {
+  if (endedCount) lines.push(`- ended sessions: ${endedCount}`);
+  lines.push('', `Unassociated GPU processes (${unassociated.length}):`);
+  if (!unassociated.length) lines.push('- none');
+  for (const row of unassociated.slice(0, 40)) {
     const agent = row.agent as Record<string, unknown> | null;
     const linked = row.session_id ? ` session=${row.session_id}` : '';
     lines.push(
@@ -934,7 +954,7 @@ function formatMachineMonitor(raw: string): string {
   for (const row of tasks.slice(0, 30)) {
     lines.push(`- ${row.state ?? '-'} owner=${row.owner ?? '-'} ${row.task_id ?? '-'}`);
   }
-  if (sessions.length > 30 || gpu.length > 40 || tasks.length > 30) {
+  if (liveGroups.length > 40 || gpu.length > 40 || tasks.length > 30) {
     lines.push('', '（列表已截断，请在机器上运行 wxm-agent-monitor --json 查看完整数据。）');
   }
   return lines.join('\n');
