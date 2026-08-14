@@ -184,6 +184,22 @@ export interface StartChannelDeps {
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
   const activeRuns = new ActiveRuns();
+  // Feishu may redeliver an event after a WebSocket reconnect. Keep a short
+  // in-memory receipt window so one user message cannot trigger two replies.
+  const seenMessageIds = new Map<string, number>();
+  const messageDedupTtlMs = 10 * 60 * 1000;
+  const acceptMessage = (messageId: string): boolean => {
+    const now = Date.now();
+    for (const [id, expiresAt] of seenMessageIds) {
+      if (expiresAt <= now) seenMessageIds.delete(id);
+    }
+    if (seenMessageIds.has(messageId)) {
+      log.info('intake', 'duplicate-skip', { msgId: messageId });
+      return false;
+    }
+    seenMessageIds.set(messageId, now + messageDedupTtlMs);
+    return true;
+  };
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
   const chatModeCache = new ChatModeCache();
@@ -335,6 +351,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   channel.on({
     message: async (msg) => {
+      if (!acceptMessage(msg.messageId)) return;
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           channel,
