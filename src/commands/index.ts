@@ -908,7 +908,6 @@ function formatMachineMonitor(raw: string): string {
   const sessions = (report.sessions ?? []) as Array<Record<string, unknown>>;
   const groups = (report.session_gpu_groups ?? []) as Array<Record<string, unknown>>;
   const gpu = (report.gpu_processes ?? []) as Array<Record<string, unknown>>;
-  const unassociated = (report.unassociated_gpu_processes ?? []) as Array<Record<string, unknown>>;
   const tasks = (report.supervisor_tasks ?? []) as Array<Record<string, unknown>>;
   const liveGroups = groups.filter((group) => {
     const row = (group.session ?? {}) as Record<string, unknown>;
@@ -937,18 +936,6 @@ function formatMachineMonitor(raw: string): string {
     }
   }
   if (endedCount) lines.push(`- ended sessions: ${endedCount}`);
-  lines.push('', `Unassociated GPU processes (${unassociated.length}):`);
-  if (!unassociated.length) lines.push('- none');
-  for (const row of unassociated.slice(0, 40)) {
-    const agent = row.agent as Record<string, unknown> | null;
-    const linked = row.session_id ? ` session=${row.session_id}` : '';
-    lines.push(
-      `- pid=${row.pid ?? '-'} gpu=${row.gpu_uuid ?? '-'} ` +
-        `agent=${row.profile ?? agent?.profile ?? 'unassociated'} ` +
-        `via=${row.association_reason ?? 'unassociated'}${linked} ` +
-        `${String(row.command ?? '').slice(0, 120)}`,
-    );
-  }
   lines.push('', 'Supervisor tasks:');
   if (!tasks.length) lines.push('- none');
   for (const row of tasks.slice(0, 30)) {
