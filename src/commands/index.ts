@@ -904,7 +904,6 @@ async function runAgentMonitor(): Promise<string> {
 
 function formatMachineMonitor(raw: string): string {
   const report = JSON.parse(raw) as Record<string, unknown>;
-  const agents = (report.agents ?? []) as Array<Record<string, unknown>>;
   const sessions = (report.sessions ?? []) as Array<Record<string, unknown>>;
   const groups = (report.session_gpu_groups ?? []) as Array<Record<string, unknown>>;
   const gpu = (report.gpu_processes ?? []) as Array<Record<string, unknown>>;
@@ -918,7 +917,7 @@ function formatMachineMonitor(raw: string): string {
     return row.state === 'ended';
   }).length;
   const lines = [
-    `机器监控 owner=${report.owner ?? '-'} agent进程=${agents.length} session=${sessions.length} GPU=${gpu.length}`,
+    `机器监控 owner=${report.owner ?? '-'} running sessions=${sessions.length} GPU=${gpu.length}`,
     '',
     'Sessions -> GPU:',
   ];
