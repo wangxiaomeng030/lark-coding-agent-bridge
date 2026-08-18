@@ -55,6 +55,12 @@ describe('buildBridgeSystemPrompt', () => {
     const prompt = buildBridgeSystemPrompt({ openId: 'ou_bot_self' });
     expect(prompt).toContain('ou_bot_self');
   });
+
+  it('only appends the Fleet capability when the run explicitly grants it', () => {
+    expect(buildBridgeSystemPrompt(undefined)).not.toContain('Agent Fleet 专属能力');
+    expect(buildBridgeSystemPrompt(undefined, 'monitor')).toContain('远程指挥未授权');
+    expect(buildBridgeSystemPrompt(undefined, 'control')).toContain('远程指挥已授权');
+  });
 });
 
 describe('prefixBridgeSystemPrompt', () => {

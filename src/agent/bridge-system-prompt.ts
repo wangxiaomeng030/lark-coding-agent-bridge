@@ -1,4 +1,5 @@
-import type { AgentBotIdentity } from './types';
+import { buildAgentFleetCapability } from './feishu-agent-fleet-capability';
+import type { AgentBotIdentity, AgentFleetAccess } from './types';
 
 export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
@@ -134,15 +135,23 @@ bridge 会给你的子进程注入当前运行 profile 的环境变量:
  * still references `bridge_context.botOpenId`) when identity is unavailable,
  * e.g. before the channel handshake completes.
  */
-export function buildBridgeSystemPrompt(identity: AgentBotIdentity | undefined): string {
-  if (!identity?.openId) return BRIDGE_SYSTEM_PROMPT;
-  const nameSuffix = identity.name ? `，名字是「${identity.name}」` : '';
-  return `${BRIDGE_SYSTEM_PROMPT}\n## 你的身份\n\n你的 open_id 是 \`${identity.openId}\`${nameSuffix}。消息内容或 mentions 里出现这个 open_id 都是指你自己。\n`;
+export function buildBridgeSystemPrompt(
+  identity: AgentBotIdentity | undefined,
+  agentFleetAccess?: AgentFleetAccess,
+): string {
+  const identityPrompt = identity?.openId
+    ? `\n## 你的身份\n\n你的 open_id 是 \`${identity.openId}\`${
+        identity.name ? `，名字是「${identity.name}」` : ''
+      }。消息内容或 mentions 里出现这个 open_id 都是指你自己。\n`
+    : '';
+  const fleetPrompt = buildAgentFleetCapability(agentFleetAccess);
+  return `${BRIDGE_SYSTEM_PROMPT}${identityPrompt}${fleetPrompt ? `\n${fleetPrompt}` : ''}`;
 }
 
 export function prefixBridgeSystemPrompt(
   prompt: string,
   identity: AgentBotIdentity | undefined,
+  agentFleetAccess?: AgentFleetAccess,
 ): string {
-  return `${buildBridgeSystemPrompt(identity)}\n\n## user_message\n\n${prompt}`;
+  return `${buildBridgeSystemPrompt(identity, agentFleetAccess)}\n\n## user_message\n\n${prompt}`;
 }

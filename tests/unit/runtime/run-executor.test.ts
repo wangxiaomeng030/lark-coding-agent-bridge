@@ -25,12 +25,14 @@ describe('RunExecutor policy runtime options', () => {
         sandbox: 'workspace-write',
         permissionMode: 'acceptEdits',
       }),
+      agentFleetAccess: 'monitor',
     });
 
     expect(agent.runOptions[0]).toMatchObject({
       runId: 'run-policy',
       sandbox: 'workspace-write',
       permissionMode: 'acceptEdits',
+      agentFleetAccess: 'monitor',
     });
 
     await collect(execution.subscribe());

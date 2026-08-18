@@ -63,6 +63,7 @@ describe('IM run flow', () => {
       workspaces: h.workspaces,
       executor: h.executor,
       now: 1000,
+      agentFleetAccess: 'control',
     });
 
     expect(result.ok).toBe(true);
@@ -73,6 +74,7 @@ describe('IM run flow', () => {
       runId: 'run-1',
       cwd: workspaceRealpath,
       sessionId: 'sess-1',
+      agentFleetAccess: 'control',
     });
   });
 

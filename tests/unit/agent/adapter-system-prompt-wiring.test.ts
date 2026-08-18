@@ -72,6 +72,22 @@ describe('ClaudeAdapter system prompt wiring', () => {
     expect(systemPromptFileContent()).toBe(buildBridgeSystemPrompt(undefined));
   });
 
+  it('writes per-run Fleet access into the system prompt file', () => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const adapter = new ClaudeAdapter();
+
+    adapter.run({
+      runId: 'r1',
+      prompt: 'hi',
+      cwd: '/tmp',
+      agentFleetAccess: 'monitor',
+    });
+
+    expect(systemPromptFileContent()).toContain('远程指挥未授权');
+    expect(systemPromptFileContent()).not.toContain('call M1/S1 send');
+  });
+
   function systemPromptFileContent(): string {
     const args = spawnMock.spawnProcess.mock.calls[0]?.[1] as string[];
     const flagIndex = args.indexOf('--append-system-prompt-file');
@@ -112,6 +128,23 @@ describe('CodexAdapter system prompt wiring', () => {
 
     const stdin = await readAll(child.stdin);
     expect(stdin).toBe(prefixBridgeSystemPrompt('hi', undefined));
+  });
+
+  it('prefixes authorized Fleet control only for a control run', async () => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const adapter = codexAdapter();
+
+    adapter.run({
+      runId: 'r1',
+      prompt: 'hi',
+      cwd: '/tmp',
+      agentFleetAccess: 'control',
+    });
+
+    const stdin = await readAll(child.stdin);
+    expect(stdin).toContain('远程指挥已授权');
+    expect(stdin).toContain('call M1/S1 send --prompt');
   });
 });
 
