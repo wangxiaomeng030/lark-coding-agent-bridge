@@ -870,6 +870,12 @@ function agentMonitorCliPath(): string {
   throw new Error('未配置 WXM_AGENT_MONITOR_CLI。请将它设置为 wxm-agent-monitor 的绝对路径。');
 }
 
+function agentFleetCliPath(): string {
+  const configured = process.env.WXM_AGENT_FLEET_CLI?.trim();
+  if (configured) return configured;
+  throw new Error('未配置 WXM_AGENT_FLEET_CLI。请将它设置为 wxm-agent-fleet 的绝对路径。');
+}
+
 async function runAppServerCli(
   provider: AgentProvider,
   args: string[],
@@ -902,12 +908,90 @@ async function runAgentMonitor(): Promise<string> {
   return stdout.trim();
 }
 
+async function runAgentFleet(args: string[], timeoutMs = 30_000): Promise<string> {
+  const fleetRoot = process.env.WXM_AGENT_FLEET_ROOT?.trim();
+  const prefix = fleetRoot ? ['--root', fleetRoot] : [];
+  const { stdout, stderr } = await execFileAsync(agentFleetCliPath(), [...prefix, '--json', ...args], {
+    env: process.env,
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (stderr.trim()) log.info('agent-fleet', 'stderr', { message: stderr.trim().slice(-2000) });
+  return stdout.trim();
+}
+
+function formatFleetMachines(raw: string): string {
+  const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
+  if (!rows.length) return '当前没有机器注册到 Agent Fleet。';
+  const lines = ['Agent Fleet machines:'];
+  for (const row of rows) {
+    const monitor = (row.monitor ?? {}) as Record<string, unknown>;
+    const sessions = Array.isArray(monitor.sessions) ? monitor.sessions.length : 0;
+    const tasks = Array.isArray(monitor.supervisor_tasks) ? monitor.supervisor_tasks.length : 0;
+    lines.push(
+      `- ${row.machine_id ?? '-'} ${row.online ? 'online' : 'offline'} ` +
+        `heartbeat=${row.heartbeat_age_sec ?? '-'}s sessions=${sessions} tasks=${tasks}` +
+        `${row.busy_request ? ` busy=${row.busy_request}` : ''}`,
+    );
+    if (row.monitor_error) lines.push(`  monitor error: ${String(row.monitor_error).slice(0, 200)}`);
+  }
+  return lines.join('\n');
+}
+
+function formatFleetMonitor(raw: string): string {
+  const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
+  if (!rows.length) return '当前没有机器注册到 Agent Fleet。';
+  const sections: string[] = [];
+  for (const row of rows) {
+    const heading =
+      `Machine ${row.machine_id ?? '-'} ${row.online ? 'online' : 'offline'} ` +
+      `heartbeat=${row.heartbeat_age_sec ?? '-'}s`;
+    const notices = [
+      ...(!row.online ? ['节点心跳已过期，以下是最后一次快照。'] : []),
+      ...(row.monitor_error ? [`monitor error: ${String(row.monitor_error).slice(0, 500)}`] : []),
+    ];
+    const monitor = row.monitor;
+    if (monitor && typeof monitor === 'object') {
+      sections.push(
+        `${heading}${notices.length ? `\n${notices.map((line) => `  ${line}`).join('\n')}` : ''}` +
+          `\n${formatMachineMonitor(JSON.stringify(monitor))}`,
+      );
+    } else {
+      sections.push(`${heading}${notices.length ? `\n${notices.join('\n')}` : ''}`);
+    }
+  }
+  return sections.join('\n\n').slice(0, 45_000);
+}
+
+async function runRemoteAppServerCli(
+  machine: string,
+  provider: AgentProvider,
+  action: string,
+  options: { threadId?: string; cwd?: string; prompt?: string; limit?: string } = {},
+): Promise<string> {
+  const timeoutSec = Number(process.env.WXM_AGENT_FLEET_REQUEST_TIMEOUT_SEC ?? 600);
+  const args = ['call', machine, action, '--provider', provider, '--timeout', String(timeoutSec)];
+  if (options.threadId) args.push('--thread-id', options.threadId);
+  if (options.cwd) args.push('--cwd', options.cwd);
+  if (options.prompt) args.push('--prompt', options.prompt);
+  if (options.limit) args.push('--limit', options.limit);
+  const raw = await runAgentFleet(args, (timeoutSec + 15) * 1000);
+  const response = JSON.parse(raw) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(
+      `远程机器 ${machine} 执行失败：${String(response.stderr ?? `exit ${response.returncode ?? '-'}`)}`,
+    );
+  }
+  return String(response.stdout ?? '').trim();
+}
+
 function formatMachineMonitor(raw: string): string {
   const report = JSON.parse(raw) as Record<string, unknown>;
   const sessions = (report.sessions ?? []) as Array<Record<string, unknown>>;
   const groups = (report.session_gpu_groups ?? []) as Array<Record<string, unknown>>;
   const gpu = (report.gpu_processes ?? []) as Array<Record<string, unknown>>;
   const tasks = (report.supervisor_tasks ?? []) as Array<Record<string, unknown>>;
+  const unresolvedGpuCount = Number(report.unassociated_gpu_count ?? 0);
   const liveGroups = groups.filter((group) => {
     const row = (group.session ?? {}) as Record<string, unknown>;
     return row.state === 'active' || row.state === 'idle';
@@ -918,19 +1002,45 @@ function formatMachineMonitor(raw: string): string {
   }).length;
   const lines = [
     `机器监控 owner=${report.owner ?? '-'} running sessions=${sessions.length} GPU=${gpu.length}`,
+    ...(unresolvedGpuCount > 0
+      ? [`未关联 GPU 进程=${unresolvedGpuCount}（host PID 未解析，不推断 session 归属）`]
+      : []),
     '',
-    'Sessions -> GPU:',
+    'Sessions -> Supervisor tasks:',
   ];
   if (!sessions.length) lines.push('- none');
   for (const group of liveGroups.slice(0, 40)) {
     const row = (group.session ?? {}) as Record<string, unknown>;
     const linked = (group.gpu_processes ?? []) as Array<Record<string, unknown>>;
-    lines.push(`- ${row.state ?? '-'} ${row.profile ?? '-'} ${row.session_id ?? '-'} ${String(row.title ?? '').slice(0, 100)}`);
-    if (!linked.length) {
-      lines.push('  GPU: none');
+    const sessionId = String(row.session_id ?? '-');
+    const pids = Array.isArray(row.pids) ? row.pids.map(String).join(',') : '';
+    if (sessionId.startsWith('process-group:')) {
+      lines.push(
+        `- ${row.state ?? '-'} ${row.profile ?? '-'} ${sessionId} ` +
+          `(thread ID 未解析${pids ? `; pids=${pids}` : ''}) cwd=${String(row.cwd ?? '-')}`,
+      );
     } else {
-      for (const process of linked) {
-        lines.push(`  GPU pid=${process.pid ?? '-'} ${process.gpu_uuid ?? '-'} via=${process.association_reason ?? '-'} ${String(process.command ?? '').slice(0, 100)}`);
+      lines.push(`- ${row.state ?? '-'} ${row.profile ?? '-'} ${sessionId} ${String(row.title ?? '').slice(0, 100)}`);
+    }
+    const sessionTasks = tasks.filter((task) => String(task.session_id ?? '') === sessionId);
+    const taskById = new Map(tasks.map((task) => [String(task.task_id ?? ''), task]));
+    for (const process of linked) {
+      const taskId = String(process.supervisor_task_id ?? '');
+      if (taskId && !sessionTasks.some((task) => String(task.task_id ?? '') === taskId)) {
+        const task = taskById.get(taskId);
+        if (task) sessionTasks.push(task);
+      }
+    }
+    if (!sessionTasks.length) {
+      lines.push('  Supervisor task: none');
+    } else {
+      for (const task of sessionTasks) {
+        const taskId = String(task.task_id ?? '-');
+        const gpuPids = Array.isArray(task.gpu_pids) ? task.gpu_pids : [];
+        lines.push(
+          `  Supervisor task=${taskId} GPUs=${gpuPids.length} ` +
+            `state=${String(task?.state ?? 'running')}`,
+        );
       }
     }
   }
@@ -963,20 +1073,42 @@ function formatAgentStatus(raw: string, provider: AgentProvider): string {
 async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
   const parts = args.trim().split(/\s+/).filter(Boolean);
   const action = parts[0] ?? 'status';
-  if (action === 'monitor' || action === 'machine' || action === 'gpu') {
-    await reply(ctx, formatMachineMonitor(await runAgentMonitor()));
+  if (action === 'machines' || action === 'nodes') {
+    await reply(ctx, formatFleetMachines(await runAgentFleet(['machines'])));
     return;
   }
-  const explicitProvider = parts[1] ?? '';
+  if (action === 'monitor' || action === 'machine' || action === 'gpu') {
+    const targetMachine = parts[1];
+    const fleetRaw = await runAgentFleet(targetMachine ? ['monitor', targetMachine] : ['monitor']);
+    const fleetRows = JSON.parse(fleetRaw) as Array<Record<string, unknown>>;
+    await reply(
+      ctx,
+      fleetRows.length
+        ? formatFleetMonitor(fleetRaw)
+        : formatMachineMonitor(await runAgentMonitor()),
+    );
+    return;
+  }
+  const firstTarget = parts[1] ?? '';
+  const remoteMachine = firstTarget && firstTarget !== 'work' && firstTarget !== 'global'
+    ? firstTarget
+    : '';
+  const providerIndex = remoteMachine ? 2 : 1;
+  const explicitProvider = parts[providerIndex] ?? '';
   const provider = monitorProvider(ctx, explicitProvider);
   if (action === 'status' || action === 'sessions') {
-    const raw = await runAppServerCli(provider, ['status']);
+    const raw = remoteMachine
+      ? await runRemoteAppServerCli(remoteMachine, provider, 'status')
+      : await runAppServerCli(provider, ['status']);
     await reply(ctx, formatAgentStatus(raw, provider));
     return;
   }
   if (action === 'history') {
-    const limit = parts[2] && /^\d+$/.test(parts[2]) ? parts[2] : '10';
-    const raw = await runAppServerCli(provider, ['history', '--limit', limit]);
+    const limitIndex = providerIndex + 1;
+    const limit = parts[limitIndex] && /^\d+$/.test(parts[limitIndex]) ? parts[limitIndex] : '10';
+    const raw = remoteMachine
+      ? await runRemoteAppServerCli(remoteMachine, provider, 'history', { limit })
+      : await runAppServerCli(provider, ['history', '--limit', limit]);
     const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
     if (rows.length === 0) {
       await reply(ctx, `当前没有可发现的 ${provider} Codex 历史会话。`);
@@ -992,15 +1124,21 @@ async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, lines.join('\n'));
     return;
   }
-  if (action === 'inspect' && parts[2]) {
-    const raw = await runAppServerCli(provider, ['inspect', parts[2]]);
+  const argumentIndex = providerIndex + 1;
+  if (action === 'inspect' && parts[argumentIndex]) {
+    const threadId = parts[argumentIndex];
+    const raw = remoteMachine
+      ? await runRemoteAppServerCli(remoteMachine, provider, 'inspect', { threadId })
+      : await runAppServerCli(provider, ['inspect', threadId]);
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     await reply(ctx, `会话详情：\n\n\`\`\`json\n${JSON.stringify(parsed, null, 2).slice(0, 12000)}\n\`\`\``);
     return;
   }
-  if (action === 'attach' && parts[2]) {
-    const threadId = parts[2];
-    const raw = await runAppServerCli(provider, ['attach', threadId]);
+  if (action === 'attach' && parts[argumentIndex]) {
+    const threadId = parts[argumentIndex];
+    const raw = remoteMachine
+      ? await runRemoteAppServerCli(remoteMachine, provider, 'attach', { threadId })
+      : await runAppServerCli(provider, ['attach', threadId]);
     const parsed = JSON.parse(raw) as { thread_id?: string; cwd?: string; status?: string };
     await reply(
       ctx,
@@ -1011,19 +1149,26 @@ async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
     );
     return;
   }
-  if (action === 'send' && parts[2] && parts.length >= 4) {
-    const threadId = parts[2];
-    const prompt = parts.slice(3).join(' ');
-    await reply(ctx, `已向 \`${threadId}\` 发送指令，等待 Codex 返回…`);
-    const raw = await runAppServerCli(provider, ['send', threadId, prompt]);
+  if (action === 'send' && parts[argumentIndex] && parts.length > argumentIndex + 1) {
+    const threadId = parts[argumentIndex];
+    const prompt = parts.slice(argumentIndex + 1).join(' ');
+    await reply(
+      ctx,
+      `已向 ${remoteMachine ? `机器 \`${remoteMachine}\` 的 ` : ''}\`${threadId}\` 发送指令，等待 Codex 返回…`,
+    );
+    const raw = remoteMachine
+      ? await runRemoteAppServerCli(remoteMachine, provider, 'send', { threadId, prompt })
+      : await runAppServerCli(provider, ['send', threadId, prompt]);
     await reply(ctx, `Codex 返回：\n\n\`\`\`text\n${raw.slice(-12000)}\n\`\`\``);
     return;
   }
-  if (action === 'start' && parts[2] && parts.length >= 4) {
-    const cwd = parts[2];
-    const prompt = parts.slice(3).join(' ');
+  if (action === 'start' && parts[argumentIndex] && parts.length > argumentIndex + 1) {
+    const cwd = parts[argumentIndex];
+    const prompt = parts.slice(argumentIndex + 1).join(' ');
     await reply(ctx, `正在创建 app-server 会话，工作目录：\`${cwd}\`…`);
-    const raw = await runAppServerCli(provider, ['start', cwd, prompt]);
+    const raw = remoteMachine
+      ? await runRemoteAppServerCli(remoteMachine, provider, 'start', { cwd, prompt })
+      : await runAppServerCli(provider, ['start', cwd, prompt]);
     const parsed = JSON.parse(raw) as { thread_id?: string; cwd?: string };
     await reply(
       ctx,
@@ -1034,10 +1179,12 @@ async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
   }
   await reply(
     ctx,
-    '用法：`/agent monitor`、`/agent status [work|global]`、`/agent history [work|global] [数量]`、' +
-      '`/agent start [work|global] <绝对目录> <任务>`、' +
-      '`/agent attach [work|global] <thread-id>`、`/agent inspect [work|global] <thread-id>`、' +
-      '`/agent send [work|global] <thread-id> <指令>`',
+    '用法：`/agent machines`、`/agent monitor [machine]`、' +
+      '`/agent status [machine] [work|global]`、`/agent history [machine] [work|global] [数量]`、' +
+      '`/agent start [machine] [work|global] <绝对目录> <任务>`、' +
+      '`/agent attach [machine] [work|global] <thread-id>`、' +
+      '`/agent inspect [machine] [work|global] <thread-id>`、' +
+      '`/agent send [machine] [work|global] <thread-id> <指令>`',
   );
 }
 
