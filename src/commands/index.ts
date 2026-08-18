@@ -923,15 +923,16 @@ async function runAgentFleet(args: string[], timeoutMs = 30_000): Promise<string
 function formatFleetMachines(raw: string): string {
   const rows = JSON.parse(raw) as Array<Record<string, unknown>>;
   if (!rows.length) return '当前没有机器注册到 Agent Fleet。';
-  const lines = ['Agent Fleet machines:'];
+  const lines = ['Agent Fleet 机器：'];
   for (const row of rows) {
     const monitor = (row.monitor ?? {}) as Record<string, unknown>;
     const sessions = Array.isArray(monitor.sessions) ? monitor.sessions.length : 0;
     const tasks = Array.isArray(monitor.supervisor_tasks) ? monitor.supervisor_tasks.length : 0;
     lines.push(
-      `- ${row.machine_id ?? '-'} ${row.online ? 'online' : 'offline'} ` +
-        `heartbeat=${row.heartbeat_age_sec ?? '-'}s sessions=${sessions} tasks=${tasks}` +
-        `${row.busy_request ? ` busy=${row.busy_request}` : ''}`,
+      `- ${row.machine_label ?? '未命名机器'} [${row.machine_alias ?? '-'}] · ` +
+        `${row.online ? '在线' : '离线'} · ${sessions} 个会话 · ${tasks} 个任务\n` +
+        `  主机：${row.machine_id ?? '-'} · 心跳：${row.heartbeat_age_sec ?? '-'}s` +
+        `${row.busy_request ? ' · 正在处理远程指令' : ''}`,
     );
     if (row.monitor_error) lines.push(`  monitor error: ${String(row.monitor_error).slice(0, 200)}`);
   }
@@ -944,8 +945,9 @@ function formatFleetMonitor(raw: string): string {
   const sections: string[] = [];
   for (const row of rows) {
     const heading =
-      `Machine ${row.machine_id ?? '-'} ${row.online ? 'online' : 'offline'} ` +
-      `heartbeat=${row.heartbeat_age_sec ?? '-'}s`;
+      `${row.machine_label ?? '未命名机器'} [${row.machine_alias ?? '-'}] · ` +
+      `${row.online ? '在线' : '离线'}\n` +
+      `主机：${row.machine_id ?? '-'} · 心跳：${row.heartbeat_age_sec ?? '-'}s`;
     const notices = [
       ...(!row.online ? ['节点心跳已过期，以下是最后一次快照。'] : []),
       ...(row.monitor_error ? [`monitor error: ${String(row.monitor_error).slice(0, 500)}`] : []),
@@ -954,7 +956,7 @@ function formatFleetMonitor(raw: string): string {
     if (monitor && typeof monitor === 'object') {
       sections.push(
         `${heading}${notices.length ? `\n${notices.map((line) => `  ${line}`).join('\n')}` : ''}` +
-          `\n${formatMachineMonitor(JSON.stringify(monitor))}`,
+          `\n${formatMachineMonitor(JSON.stringify(monitor), row)}`,
       );
     } else {
       sections.push(`${heading}${notices.length ? `\n${notices.join('\n')}` : ''}`);
@@ -965,12 +967,13 @@ function formatFleetMonitor(raw: string): string {
 
 async function runRemoteAppServerCli(
   machine: string,
-  provider: AgentProvider,
+  provider: AgentProvider | undefined,
   action: string,
   options: { threadId?: string; cwd?: string; prompt?: string; limit?: string } = {},
 ): Promise<string> {
   const timeoutSec = Number(process.env.WXM_AGENT_FLEET_REQUEST_TIMEOUT_SEC ?? 600);
-  const args = ['call', machine, action, '--provider', provider, '--timeout', String(timeoutSec)];
+  const args = ['call', machine, action, '--timeout', String(timeoutSec)];
+  if (provider) args.push('--provider', provider);
   if (options.threadId) args.push('--thread-id', options.threadId);
   if (options.cwd) args.push('--cwd', options.cwd);
   if (options.prompt) args.push('--prompt', options.prompt);
@@ -985,7 +988,7 @@ async function runRemoteAppServerCli(
   return String(response.stdout ?? '').trim();
 }
 
-function formatMachineMonitor(raw: string): string {
+function formatMachineMonitor(raw: string, machine?: Record<string, unknown>): string {
   const report = JSON.parse(raw) as Record<string, unknown>;
   const sessions = (report.sessions ?? []) as Array<Record<string, unknown>>;
   const groups = (report.session_gpu_groups ?? []) as Array<Record<string, unknown>>;
@@ -1001,26 +1004,35 @@ function formatMachineMonitor(raw: string): string {
     return row.state === 'ended';
   }).length;
   const lines = [
-    `机器监控 owner=${report.owner ?? '-'} running sessions=${sessions.length} GPU=${gpu.length}`,
+    `概览：${sessions.length} 个运行会话 · ${tasks.length} 个 Supervisor 任务`,
     ...(unresolvedGpuCount > 0
       ? [`未关联 GPU 进程=${unresolvedGpuCount}（host PID 未解析，不推断 session 归属）`]
       : []),
     '',
-    'Sessions -> Supervisor tasks:',
+    '会话及其 Supervisor 任务：',
   ];
   if (!sessions.length) lines.push('- none');
   for (const group of liveGroups.slice(0, 40)) {
     const row = (group.session ?? {}) as Record<string, unknown>;
     const linked = (group.gpu_processes ?? []) as Array<Record<string, unknown>>;
     const sessionId = String(row.session_id ?? '-');
+    const sessionLabel = String(row.label ?? '未命名会话');
+    const sessionAlias = String(
+      row.qualified_alias ??
+        `${String(machine?.machine_alias ?? '-')}/${String(row.alias ?? '-')}`,
+    );
     const pids = Array.isArray(row.pids) ? row.pids.map(String).join(',') : '';
     if (sessionId.startsWith('process-group:')) {
       lines.push(
-        `- ${row.state ?? '-'} ${row.profile ?? '-'} ${sessionId} ` +
-          `(thread ID 未解析${pids ? `; pids=${pids}` : ''}) cwd=${String(row.cwd ?? '-')}`,
+        `- ${sessionLabel} [${sessionAlias}] · ${row.state ?? '-'} · ${row.profile ?? '-'}\n` +
+          `  thread ID 未解析${pids ? ` · pids=${pids}` : ''} · cwd=${String(row.cwd ?? '-')}`,
       );
     } else {
-      lines.push(`- ${row.state ?? '-'} ${row.profile ?? '-'} ${sessionId} ${String(row.title ?? '').slice(0, 100)}`);
+      lines.push(
+        `- ${sessionLabel} [${sessionAlias}] · ${row.state ?? '-'} · ${row.profile ?? '-'}\n` +
+          `  ${String(row.title ?? '(暂无会话摘要)').slice(0, 120)}\n` +
+          `  id=${sessionId}`,
+      );
     }
     const sessionTasks = tasks.filter((task) => String(task.session_id ?? '') === sessionId);
     const taskById = new Map(tasks.map((task) => [String(task.task_id ?? ''), task]));
@@ -1032,23 +1044,32 @@ function formatMachineMonitor(raw: string): string {
       }
     }
     if (!sessionTasks.length) {
-      lines.push('  Supervisor task: none');
+      lines.push('  Supervisor 任务：无');
     } else {
       for (const task of sessionTasks) {
         const taskId = String(task.task_id ?? '-');
-        const gpuPids = Array.isArray(task.gpu_pids) ? task.gpu_pids : [];
+        const gpuUuids = new Set(
+          gpu
+            .filter((process) => String(process.supervisor_task_id ?? '') === taskId)
+            .map((process) => String(process.gpu_uuid ?? ''))
+            .filter(Boolean),
+        );
         lines.push(
-          `  Supervisor task=${taskId} GPUs=${gpuPids.length} ` +
-            `state=${String(task?.state ?? 'running')}`,
+          `  - ${task.label ?? '未命名任务'} [${task.qualified_alias ?? '-'}] · ` +
+            `${String(task?.state ?? 'running')} · ${gpuUuids.size} GPUs\n` +
+            `    id=${taskId}`,
         );
       }
     }
   }
-  if (endedCount) lines.push(`- ended sessions: ${endedCount}`);
-  lines.push('', 'Supervisor tasks:');
+  if (endedCount) lines.push(`- 已关闭会话：${endedCount} 个`);
+  lines.push('', '全部 Supervisor 任务：');
   if (!tasks.length) lines.push('- none');
   for (const row of tasks.slice(0, 30)) {
-    lines.push(`- ${row.state ?? '-'} owner=${row.owner ?? '-'} ${row.task_id ?? '-'}`);
+    lines.push(
+      `- ${row.label ?? '未命名任务'} [${row.qualified_alias ?? '-'}] · ${row.state ?? '-'}\n` +
+        `  id=${row.task_id ?? '-'}`,
+    );
   }
   if (liveGroups.length > 40 || gpu.length > 40 || tasks.length > 30) {
     lines.push('', '（列表已截断，请在机器上运行 wxm-agent-monitor --json 查看完整数据。）');
@@ -1087,6 +1108,30 @@ async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
         ? formatFleetMonitor(fleetRaw)
         : formatMachineMonitor(await runAgentMonitor()),
     );
+    return;
+  }
+  const compoundTarget = parts[1]?.includes('/') ? parts[1] : '';
+  if ((action === 'send' || action === 'task') && compoundTarget && parts.length > 2) {
+    const prompt = parts.slice(2).join(' ');
+    await reply(ctx, `已向 ${compoundTarget} 发送指令，等待 Codex 返回…`);
+    const raw = await runRemoteAppServerCli(compoundTarget, undefined, 'send', { prompt });
+    await reply(ctx, `Codex 返回：\n\n\`\`\`text\n${raw.slice(-12000)}\n\`\`\``);
+    return;
+  }
+  if ((action === 'inspect' || action === 'attach') && compoundTarget) {
+    const raw = await runRemoteAppServerCli(compoundTarget, undefined, action);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (action === 'inspect') {
+      await reply(ctx, `会话详情：\n\n\`\`\`json\n${JSON.stringify(parsed, null, 2).slice(0, 12000)}\n\`\`\``);
+    } else {
+      await reply(
+        ctx,
+        `已接入 ${compoundTarget}：\`${parsed.thread_id ?? '(未知)'}\`\n` +
+          `工作目录：\`${parsed.cwd ?? '(未知)'}\`\n` +
+          `状态：${parsed.status ?? 'unknown'}\n` +
+          `后续可直接使用 \`/agent send ${compoundTarget} <指令>\`。`,
+      );
+    }
     return;
   }
   const firstTarget = parts[1] ?? '';
@@ -1179,7 +1224,9 @@ async function handleAgent(args: string, ctx: CommandContext): Promise<void> {
   }
   await reply(
     ctx,
-    '用法：`/agent machines`、`/agent monitor [machine]`、' +
+    '推荐：`/agent machines`、`/agent monitor M1`、' +
+      '`/agent send M1/S1 <指令>`、`/agent inspect M1/S1`、`/agent task M1/T1 <指令>`。\n' +
+      '兼容用法：`/agent monitor [machine]`、' +
       '`/agent status [machine] [work|global]`、`/agent history [machine] [work|global] [数量]`、' +
       '`/agent start [machine] [work|global] <绝对目录> <任务>`、' +
       '`/agent attach [machine] [work|global] <thread-id>`、' +
