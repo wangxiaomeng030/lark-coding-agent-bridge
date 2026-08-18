@@ -1003,16 +1003,39 @@ function formatMachineMonitor(raw: string, machine?: Record<string, unknown>): s
     const row = (group.session ?? {}) as Record<string, unknown>;
     return row.state === 'ended';
   }).length;
+  const stateLabel = (value: unknown): string => {
+    const state = String(value ?? '-');
+    return {
+      active: '运行中',
+      idle: '空闲',
+      ended: '已结束',
+      running: '运行中',
+      queued: '排队中',
+      failed: '失败',
+      completed: '已完成',
+    }[state] ?? state;
+  };
+  const aliasOrder = (value: unknown, prefix: string): number => {
+    const match = String(value ?? '').match(new RegExp(`${prefix}(\\d+)$`, 'i'));
+    return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+  };
+  const projectPath = (value: unknown): string => String(value ?? '').trim() || '(未知)';
+  const orderedGroups = [...liveGroups].sort((left, right) => {
+    const leftSession = (left.session ?? {}) as Record<string, unknown>;
+    const rightSession = (right.session ?? {}) as Record<string, unknown>;
+    return aliasOrder(leftSession.alias, 'S') - aliasOrder(rightSession.alias, 'S');
+  });
   const lines = [
     `概览：${sessions.length} 个运行会话 · ${tasks.length} 个 Supervisor 任务`,
     ...(unresolvedGpuCount > 0
-      ? [`未关联 GPU 进程=${unresolvedGpuCount}（host PID 未解析，不推断 session 归属）`]
+      ? [`未关联 GPU 进程：${unresolvedGpuCount}（host PID 未解析，不推断 session 归属）`]
       : []),
     '',
-    '会话及其 Supervisor 任务：',
+    `运行中的会话（${liveGroups.length}）：`,
   ];
-  if (!sessions.length) lines.push('- none');
-  for (const group of liveGroups.slice(0, 40)) {
+  if (!liveGroups.length) lines.push('- 无');
+  const displayedTaskIds = new Set<string>();
+  for (const [index, group] of orderedGroups.slice(0, 40).entries()) {
     const row = (group.session ?? {}) as Record<string, unknown>;
     const linked = (group.gpu_processes ?? []) as Array<Record<string, unknown>>;
     const sessionId = String(row.session_id ?? '-');
@@ -1021,19 +1044,16 @@ function formatMachineMonitor(raw: string, machine?: Record<string, unknown>): s
       row.qualified_alias ??
         `${String(machine?.machine_alias ?? '-')}/${String(row.alias ?? '-')}`,
     );
-    const pids = Array.isArray(row.pids) ? row.pids.map(String).join(',') : '';
+    lines.push(
+      `${index + 1}. ${sessionLabel} [${sessionAlias}] · ${stateLabel(row.state)} · ${row.profile ?? '-'}\n` +
+        `   工程目录：${projectPath(row.cwd)}`,
+    );
     if (sessionId.startsWith('process-group:')) {
-      lines.push(
-        `- ${sessionLabel} [${sessionAlias}] · ${row.state ?? '-'} · ${row.profile ?? '-'}\n` +
-          `  thread ID 未解析${pids ? ` · pids=${pids}` : ''} · cwd=${String(row.cwd ?? '-')}`,
-      );
+      lines.push('   会话关联：未解析（仅确认 Codex 进程正在运行）');
     } else {
-      lines.push(
-        `- ${sessionLabel} [${sessionAlias}] · ${row.state ?? '-'} · ${row.profile ?? '-'}\n` +
-          `  ${String(row.title ?? '(暂无会话摘要)').slice(0, 120)}\n` +
-          `  id=${sessionId}`,
-      );
+      lines.push(`   最近消息：${String(row.title ?? '(暂无会话摘要)').slice(0, 140)}`);
     }
+
     const sessionTasks = tasks.filter((task) => String(task.session_id ?? '') === sessionId);
     const taskById = new Map(tasks.map((task) => [String(task.task_id ?? ''), task]));
     for (const process of linked) {
@@ -1043,11 +1063,17 @@ function formatMachineMonitor(raw: string, machine?: Record<string, unknown>): s
         if (task) sessionTasks.push(task);
       }
     }
-    if (!sessionTasks.length) {
-      lines.push('  Supervisor 任务：无');
+    const orderedTasks = [...new Map(
+      sessionTasks.map((task) => [String(task.task_id ?? ''), task]),
+    ).values()].sort(
+      (left, right) => aliasOrder(left.alias, 'T') - aliasOrder(right.alias, 'T'),
+    );
+    if (!orderedTasks.length) {
+      lines.push('   Supervisor 任务：无');
     } else {
-      for (const task of sessionTasks) {
+      for (const task of orderedTasks) {
         const taskId = String(task.task_id ?? '-');
+        displayedTaskIds.add(taskId);
         const gpuUuids = new Set(
           gpu
             .filter((process) => String(process.supervisor_task_id ?? '') === taskId)
@@ -1055,21 +1081,26 @@ function formatMachineMonitor(raw: string, machine?: Record<string, unknown>): s
             .filter(Boolean),
         );
         lines.push(
-          `  - ${task.label ?? '未命名任务'} [${task.qualified_alias ?? '-'}] · ` +
-            `${String(task?.state ?? 'running')} · ${gpuUuids.size} GPUs\n` +
-            `    id=${taskId}`,
+          `   Supervisor 任务：${task.label ?? '未命名任务'} ` +
+            `[${task.qualified_alias ?? '-'}] · ${stateLabel(task.state)} · ${gpuUuids.size} GPUs\n` +
+            `   任务工程目录：${projectPath(task.cwd)}`,
         );
       }
     }
   }
-  if (endedCount) lines.push(`- 已关闭会话：${endedCount} 个`);
-  lines.push('', '全部 Supervisor 任务：');
-  if (!tasks.length) lines.push('- none');
-  for (const row of tasks.slice(0, 30)) {
-    lines.push(
-      `- ${row.label ?? '未命名任务'} [${row.qualified_alias ?? '-'}] · ${row.state ?? '-'}\n` +
-        `  id=${row.task_id ?? '-'}`,
-    );
+  const unlinkedTasks = tasks
+    .filter((task) => !displayedTaskIds.has(String(task.task_id ?? '')))
+    .sort((left, right) => aliasOrder(left.alias, 'T') - aliasOrder(right.alias, 'T'));
+  if (endedCount) lines.push('', `已结束会话：${endedCount} 个`);
+  if (unlinkedTasks.length) {
+    lines.push('', `未关联到运行会话的 Supervisor 任务（${unlinkedTasks.length}）：`);
+    for (const [index, task] of unlinkedTasks.slice(0, 30).entries()) {
+      lines.push(
+        `${index + 1}. ${task.label ?? '未命名任务'} [${task.qualified_alias ?? '-'}] · ` +
+          `${stateLabel(task.state)}\n` +
+          `   任务工程目录：${projectPath(task.cwd)}`,
+      );
+    }
   }
   if (liveGroups.length > 40 || gpu.length > 40 || tasks.length > 30) {
     lines.push('', '（列表已截断，请在机器上运行 wxm-agent-monitor --json 查看完整数据。）');
