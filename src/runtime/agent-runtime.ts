@@ -39,7 +39,7 @@ export function createRuntimeAgent(
       throw new Error('codex profile requires codex.binaryPath');
     }
     return new CodexAdapter({
-      binary: codex.binaryPath,
+      binary: process.env.LARK_CHANNEL_CODEX_BIN ?? codex.binaryPath,
       profileStateDir: appPaths.profileDir,
       ...(codex.codexHome ? { codexHome: codex.codexHome } : {}),
       inheritCodexHome: codex.inheritCodexHome === true,

@@ -94,8 +94,9 @@ export async function runSecretsSet(
     console.error('✗ 取消(secret 为空)');
     process.exit(1);
   }
-  await setAppSecret(appId, plaintext, opts);
-  console.log(`✓ 已加密存到 ~/.lark-channel/secrets.enc`);
+  const appPaths = await resolveSecretProfilePaths(opts);
+  await setSecret(secretKeyForApp(appId), plaintext, appPaths);
+  console.log(`✓ 已加密存到 ${appPaths.secretsFile}`);
 }
 
 export async function runSecretsList(opts: SecretProfileOptions = {}): Promise<void> {
